@@ -43,7 +43,7 @@ Receipts carry a `detail` line. Find its wording below.
 | `HEAD changed before branch creation` / `branch or HEAD changed before staging` | `expected_head` is stale. Read HEAD again and resubmit. |
 | `index already contains staged changes` | Something was staged by hand. Unstage it (the operator), then resubmit. |
 | `staged paths do not match request` | A listed path is ignored by `.gitignore`, misspelled, or unchanged. The index is left for inspection; the operator unstages. |
-| `checking staged diff failed: ... trailing whitespace` | Fix the whitespace error the detail names and resubmit. |
+| `checking staged diff failed: ... trailing whitespace` | Fix the whitespace error the detail names and resubmit. Nothing was committed: the runner unstaged the files and, for a new branch, switched back to the base and deleted the branch, so a fresh request starts clean. The same happens when the commit itself fails. |
 | `CI did not complete within N minutes` | CI is slow or stuck. Resubmit with `resume: true` once it finishes, or raise `ci.timeout_minutes`. If GitHub shows every job green, `ci.required_jobs` does not match the names GitHub shows: run `init --force` with `--job` per name, or fix the config. |
 | `base branch moved while CI ran` | Another PR merged first. Update the branch (the operator merges or rebases the base in), then resume. |
 | `PR changed, became draft, or targets another base` | Someone edited the PR on GitHub. Undo the edit or resubmit so the runner rewrites title and body. |

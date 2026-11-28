@@ -2089,6 +2089,41 @@ fn check_operator_setup(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// After a failure before the commit: unstage the request's files and, when this request created
+/// its branch, switch back to the base and delete that branch (it holds no commit of its own).
+/// Returns what was done, for the receipt.
+fn put_back(config: &Config, request: &Request) -> String {
+    let mut args = vec!["reset", "-q", "--"];
+    args.extend(request.files.iter().map(String::as_str));
+    if checked_or(git(config, &args, false), "unstaging").is_err() {
+        return "could not unstage; index left for inspection".into();
+    }
+    if !request.create_branch {
+        return "files unstaged, changes kept".into();
+    }
+    let back = checked_or(
+        git(config, &["switch", &config.base_branch], false),
+        "switching back",
+    )
+    .and_then(|_| {
+        checked_or(
+            git(config, &["branch", "-D", &request.branch], false),
+            "deleting branch",
+        )
+    });
+    match back {
+        Ok(_) => format!(
+            "files unstaged, back on {} with the changes kept",
+            config.base_branch
+        ),
+        Err(e) => format!("files unstaged, but {e}"),
+    }
+}
+
+fn checked_or(output: Result<Capture>, label: &str) -> Result<String> {
+    checked(output?, label)
+}
+
 /// Runs one request after `check_operator_setup` passed.
 fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Result<Receipt> {
     validate_request(request, &config.policy())?;
@@ -2162,14 +2197,21 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
             if staged.is_empty() || !staged.is_subset(&allowed) {
                 bail!("staged paths do not match request; index left for inspection");
             }
-            checked(
+            let committed = checked(
                 git(config, &["diff", "--cached", "--check"], false)?,
                 "checking staged diff",
-            )?;
-            checked(
-                git(config, &["commit", "-m", &request.commit_message], true)?,
-                "committing",
-            )?;
+            )
+            .and_then(|_| {
+                checked(
+                    git(config, &["commit", "-m", &request.commit_message], true)?,
+                    "committing",
+                )
+            });
+            if let Err(e) = committed {
+                // Nothing was committed, so the operator's tree goes back as it was (owner,
+                // 2026-11-27: a whitespace error left 72 files staged on the new branch).
+                bail!("{e}; {}", put_back(config, request));
+            }
             commit_identity(config, &request.commit_message)?;
             checked(
                 git(config, &["rev-parse", "HEAD"], false)?,
