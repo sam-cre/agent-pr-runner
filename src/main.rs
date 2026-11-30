@@ -2415,10 +2415,32 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
     }
     timeline.mark("merged");
     let refresh = (|| -> Result<()> {
-        checked(
-            git(config, &["switch", &config.base_branch], false)?,
-            "switching to base",
-        )?;
+        let switched = git(config, &["switch", &config.base_branch], false)?;
+        if !switched.success {
+            // A file in the merged PR was edited again while CI ran, so the switch would overwrite
+            // it. When the merged base's tree equals the branch's, moving the base there keeps
+            // those edits; otherwise the switch's own error stands.
+            let remote_base = format!("{}/{}", config.remote, config.base_branch);
+            checked(
+                git(
+                    config,
+                    &["fetch", &config.remote, &config.base_branch],
+                    false,
+                )?,
+                "fetching base",
+            )?;
+            if !git(config, &["diff", "--quiet", "HEAD", &remote_base], false)?.success {
+                checked(switched, "switching to base")?;
+            }
+            checked(
+                git(
+                    config,
+                    &["checkout", "-B", &config.base_branch, &remote_base],
+                    false,
+                )?,
+                "moving base onto the merged remote",
+            )?;
+        }
         checked(
             git(
                 config,

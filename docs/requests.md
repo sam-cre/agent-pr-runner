@@ -75,6 +75,11 @@ with spaces is quoted for PowerShell with `&`.
 | `unknown_id` | `unknown` (from `status`) | Check the id. |
 | `unclassified` | an `error` receipt from an older runner | Read `detail`. |
 
+After a merge the runner switches back to the base. When an agent edited a file from the merged
+pull request again while CI ran, the plain switch would overwrite it; if the merged base's tree
+equals the branch's, the runner moves the base onto the merged remote instead, which keeps those
+edits, and the receipt is `merged`. Only a real difference still ends `merged_needs_refresh`.
+
 `failure_kind` on `needs_fix` is `test_failure`, `lint`, `build`, `infra_transient`, or `unknown`.
 
 `phases` lists each step the request finished, in order, with `ms` since the runner took it:
