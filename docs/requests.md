@@ -25,9 +25,9 @@ nothing. Both print one line per problem with its fix, for example:
 problem operator_only: .gitignore is operator-only; the operator must change it by hand. fix: leave .gitignore out (publish: --exclude .gitignore) and ask the operator to apply it
 ```
 
-Besides every field rule below, they check: an id already used, `expected_head` against HEAD, the
-checkout's branch, staged files, files with no change, the remote against the config, whether the
-base branch matches GitHub, commit emails that GitHub may reject as private, and whether `serve`
+Besides every field rule below, they check: an id already used, `expected_head` against GitHub's
+base (a new branch) or the branch's own head (an existing one), files with no change, the remote
+against the config, commit emails that GitHub may reject as private, and whether `serve`
 is running on the current config (from its heartbeat file, `serve.json` in the queue). `warning`
 lines do not stop the request.
 
@@ -75,10 +75,18 @@ with spaces is quoted for PowerShell with `&`.
 | `unknown_id` | `unknown` (from `status`) | Check the id. |
 | `unclassified` | an `error` receipt from an older runner | Read `detail`. |
 
-After a merge the runner switches back to the base. When an agent edited a file from the merged
-pull request again while CI ran, the plain switch would overwrite it; if the merged base's tree
-equals the branch's, the runner moves the base onto the merged remote instead, which keeps those
-edits, and the receipt is `merged`. Only a real difference still ends `merged_needs_refresh`.
+Every request builds its commit in its own git worktree (a second working folder on the same
+repository, under the runner's `work/` folder), started from GitHub's base. The runner copies the
+listed files from the shared checkout into it, so the checkout's branch, index and edits are never
+touched and two chats can publish at once. Nothing depends on which branch the checkout is on.
+
+After a merge the runner removes the worktree and fast-forwards the checkout's base to GitHub. When
+an agent edited a file from the merged pull request again while CI ran, the base moves under those
+edits (they are kept) as long as the merge changed no other file; otherwise the receipt is
+`merged_needs_refresh`. A checkout on another branch is left on it; only the local base ref moves.
+
+`cancel QUEUE_DIR ID` withdraws a request that is still waiting in the queue and writes a
+`cancelled` receipt (`action: done`). A request the runner already started cannot be cancelled.
 
 `failure_kind` on `needs_fix` is `test_failure`, `lint`, `build`, `infra_transient`, or `unknown`.
 

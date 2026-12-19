@@ -750,3 +750,22 @@ fn deleted_files_pass_even_when_their_folder_is_gone() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_queued_request_can_be_cancelled_but_a_running_one_cannot() {
+    let dir = std::env::temp_dir().join(format!("agent-pr-runner-cancel-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(queue_path(&dir, "a1", "request"), "{}").unwrap();
+    cancel(&dir, "a1").unwrap();
+    assert!(!queue_path(&dir, "a1", "request").exists());
+    assert!(queue_path(&dir, "a1", "sent").exists());
+    let receipt: Receipt =
+        serde_json::from_slice(&fs::read(queue_path(&dir, "a1", "result")).unwrap()).unwrap();
+    assert_eq!(receipt.status, "cancelled");
+    // Already running: the request file is gone from the queue, so there is nothing to withdraw.
+    fs::write(queue_path(&dir, "a2", "processing"), "{}").unwrap();
+    assert!(cancel(&dir, "a2").is_err());
+    assert!(!queue_path(&dir, "a2", "result").exists());
+    let _ = fs::remove_dir_all(&dir);
+}

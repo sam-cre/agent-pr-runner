@@ -38,12 +38,11 @@ Receipts carry a `detail` line. Find its wording below.
 
 | Message | Cause and fix |
 | --- | --- |
-| `branch creation requires the checkout to be on the base branch` | Switch the working copy to the base branch first (the operator, or a read-only check of where it is). After a `merged` receipt the runner leaves it there. |
-| `local base branch is not up to date with the remote` | The operator pulls the base branch, then resubmit with the new HEAD. |
-| `HEAD changed before branch creation` / `branch or HEAD changed before staging` | `expected_head` is stale. Read HEAD again and resubmit. |
-| `index already contains staged changes` | Something was staged by hand. Unstage it (the operator), then resubmit. |
-| `staged paths do not match request` | A listed path is ignored by `.gitignore`, misspelled, or unchanged. The index is left for inspection; the operator unstages. |
-| `checking staged diff failed: ... trailing whitespace` | Fix the whitespace error the detail names and resubmit. Nothing was committed: the runner unstaged the files and, for a new branch, switched back to the base and deleted the branch, so a fresh request starts clean. The same happens when the commit itself fails. |
+| `... differs between the shared checkout's HEAD and origin/main` | A listed file changed on GitHub since the checkout's base. Fast-forward the checkout (the operator), then republish. |
+| `the remote base moved since the request was made` | Another PR merged while this one queued. Run `publish` again. |
+| `branch or HEAD changed before staging` | `expected_head` is stale. Run `publish` again. |
+| `staged paths do not match request` | A listed path is ignored by `.gitignore`, misspelled, or unchanged. Nothing was committed; the worktree was removed. |
+| `checking staged diff failed: ... trailing whitespace` | Fix the whitespace error the detail names and resubmit. Nothing was committed: the runner removed the request's worktree and, for a new branch, deleted the branch (the shared checkout was never touched), so a fresh request starts clean. The same happens when the commit itself fails. |
 | `CI did not complete within N minutes` | CI is slow or stuck. Resubmit with `resume: true` once it finishes, or raise `ci.timeout_minutes`. If GitHub shows every job green, `ci.required_jobs` does not match the names GitHub shows: run `init --force` with `--job` per name, or fix the config. |
 | `base branch moved while CI ran` | Another PR merged first. Update the branch (the operator merges or rebases the base in), then resume. |
 | `PR changed, became draft, or targets another base` | Someone edited the PR on GitHub. Undo the edit or resubmit so the runner rewrites title and body. |

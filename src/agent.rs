@@ -187,19 +187,16 @@ pub(crate) fn legacy_action(status: &str) -> &'static str {
     }
 }
 
-/// Whether a failed request's commit exists: the checkout is on its branch, at a commit the
+/// Whether a failed request's commit exists: its branch is past `expected_head`, at a commit the
 /// runner made with this message. The rest is then a resume, not a new commit.
 fn committed(config: &Config, request: &Request) -> bool {
-    let read = |args: &[&str]| {
-        git(config, args, false)
-            .ok()
-            .filter(|out| out.success)
-            .map(|out| out.stdout.trim().to_string())
-    };
-    let on_branch = read(&["branch", "--show-current"]).as_deref() == Some(&request.branch);
-    let moved =
-        request.resume || read(&["rev-parse", "HEAD"]).as_deref() != Some(&request.expected_head);
-    on_branch && moved && commit_identity(config, &request.commit_message).is_ok()
+    let rev = format!("refs/heads/{}", request.branch);
+    let head = git(config, &["rev-parse", "--verify", "--quiet", &rev], false)
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| out.stdout.trim().to_string());
+    let moved = request.resume || head.is_some_and(|h| h != request.expected_head);
+    moved && commit_identity(config, &rev, &request.commit_message).is_ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -522,20 +519,8 @@ fn state_problems(
             "ask the operator to rerun init --force for this repository, then restart serve",
         ));
     }
-    let staged = read_git(
-        config,
-        &["diff", "--cached", "--name-only"],
-        "checking index",
-    )?;
-    if !staged.is_empty() {
-        found.push(Problem::new(
-            "index_not_empty",
-            "files are already staged; the runner refuses to mix them in",
-            "ask the operator to unstage them (git restore --staged .)",
-        ));
-    }
-    let branch = read_git(config, &["branch", "--show-current"], "checking branch")?;
-    let head = read_git(config, &["rev-parse", "HEAD"], "checking HEAD")?;
+    let rev = format!("refs/heads/{}", request.branch);
+    let local = git(config, &["rev-parse", "--verify", "--quiet", &rev], false)?;
     if targets_base(&request.branch, &config.base_branch) {
         found.push(Problem::new(
             "branch_is_base",
@@ -543,73 +528,38 @@ fn state_problems(
             "use a feature branch such as fix/short-purpose",
         ));
     } else if request.create_branch {
-        if !targets_base(&branch, &config.base_branch) {
+        if local.success {
             found.push(Problem::new(
-                "not_on_base",
-                format!(
-                    "create_branch needs the checkout on {}, but it is on {branch}",
-                    config.base_branch
-                ),
-                format!("set create_branch to false and branch to {branch} (publish does this)"),
-            ));
-        } else {
-            if !request.expected_head.is_empty() && request.expected_head != head {
-                found.push(stale_head(&head));
-            }
-            let exists = git(
-                config,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("refs/heads/{}", request.branch),
-                ],
-                false,
-            )?;
-            if exists.success {
-                found.push(Problem::new(
-                    "branch_exists",
-                    format!("branch {} already exists", request.branch),
-                    "pick another branch name (publish: --branch NAME)",
-                ));
-            }
-            match remote_branch_head(config) {
-                Ok(remote_head) if remote_head != head => found.push(Problem::new(
-                    "base_behind",
-                    format!(
-                        "local {} is not at GitHub's {}",
-                        config.base_branch, config.base_branch
-                    ),
-                    format!(
-                        "ask the operator to update it (git pull --ff-only {} {})",
-                        config.remote, config.base_branch
-                    ),
-                )),
-                Ok(_) => {}
-                Err(err) => found.push(Problem::warning(
-                    "remote_unreachable",
-                    format!(
-                        "could not compare with GitHub: {}",
-                        compact(&format!("{err:#}"), 200)
-                    ),
-                    "check the network; the runner repeats this check",
-                )),
-            }
-        }
-    } else {
-        if branch != request.branch {
-            found.push(Problem::new(
-                "wrong_branch",
-                format!("the checkout is on {branch}, not {}", request.branch),
-                format!(
-                    "set branch to {branch}, or start from {} with create_branch true",
-                    config.base_branch
-                ),
+                "branch_exists",
+                format!("branch {} already exists", request.branch),
+                "pick another branch name (publish: --branch NAME)",
             ));
         }
-        if request.expected_head != head {
-            found.push(stale_head(&head));
+        // The request builds from GitHub's base in its own worktree, so only the remote matters.
+        match remote_branch_head(config) {
+            Ok(remote_head)
+                if !request.expected_head.is_empty() && remote_head != request.expected_head =>
+            {
+                found.push(stale_head(&remote_head))
+            }
+            Ok(_) => {}
+            Err(err) => found.push(Problem::warning(
+                "remote_unreachable",
+                format!(
+                    "could not compare with GitHub: {}",
+                    compact(&format!("{err:#}"), 200)
+                ),
+                "check the network; the runner repeats this check",
+            )),
         }
+    } else if !local.success {
+        found.push(Problem::new(
+            "no_branch",
+            format!("branch {} does not exist here", request.branch),
+            "set create_branch to true (publish does this)",
+        ));
+    } else if local.stdout.trim() != request.expected_head {
+        found.push(stale_head(local.stdout.trim()));
     }
     if !request.resume {
         // An operator-only path is already reported by `request_problems`.
@@ -642,7 +592,7 @@ fn state_problems(
 fn stale_head(head: &str) -> Problem {
     Problem::new(
         "stale_head",
-        "expected_head is not the current HEAD (a commit happened since the request was written)",
+        "expected_head is not the current head (the base or branch moved since the request was written)",
         format!("set expected_head to {head} (publish fills it in)"),
     )
 }
@@ -671,8 +621,8 @@ fn author_problems(config: &Config, request: &Request) -> Vec<Problem> {
         return found;
     }
     let range = format!(
-        "refs/remotes/{}/{}..HEAD",
-        config.remote, config.base_branch
+        "refs/remotes/{}/{}..refs/heads/{}",
+        config.remote, config.base_branch, request.branch
     );
     let Ok(log) = git(config, &["log", "--format=%h%x00%ae%x00%ce", &range], false) else {
         return found;
@@ -943,26 +893,41 @@ pub(crate) fn publish(config_path: &Path, args: &[String]) -> Result<()> {
         .unwrap_or_default()
     };
 
-    let current = read_git(&config, &["branch", "--show-current"], "reading the branch")?;
-    if current.is_empty() {
-        bail!("the checkout is not on a branch (detached HEAD); ask the operator to switch to one");
-    }
-    let head = read_git(&config, &["rev-parse", "HEAD"], "reading HEAD")?;
-    let create_branch = targets_base(&current, &config.base_branch);
-    let branch = if create_branch {
-        options
-            .branch
-            .clone()
-            .or_else(|| old.map(|o| o.branch.clone()))
-            .unwrap_or_else(|| branch_from_message(&commit_message))
-    } else {
-        if options.branch.as_ref().is_some_and(|b| *b != current) {
-            bail!(
-                "--branch only applies when starting on {}; the checkout is on {current}",
-                config.base_branch
-            );
+    // Each request builds in its own worktree, so the checkout's branch and HEAD do not matter.
+    // A retry whose branch still exists continues on it; anything else starts from GitHub's base.
+    let existing = old.map(|o| o.branch.clone()).filter(|b| {
+        git(
+            &config,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{b}"),
+            ],
+            false,
+        )
+        .is_ok_and(|out| out.success)
+    });
+    let (branch, create_branch, head) = match existing {
+        Some(branch) => {
+            if options.branch.as_ref().is_some_and(|b| *b != branch) {
+                bail!("--branch cannot change the branch of a retry ({branch} still exists)");
+            }
+            let head = read_git(
+                &config,
+                &["rev-parse", &format!("refs/heads/{branch}")],
+                "reading the branch head",
+            )?;
+            (branch, false, head)
         }
-        current.clone()
+        None => {
+            let branch = options
+                .branch
+                .clone()
+                .or_else(|| old.map(|o| o.branch.clone()))
+                .unwrap_or_else(|| branch_from_message(&commit_message));
+            (branch, true, remote_branch_head(&config)?)
+        }
     };
 
     let changed = changed_files(&config)?;
