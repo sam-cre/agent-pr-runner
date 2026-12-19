@@ -2702,6 +2702,7 @@ fn status(queue: &Path, id: &str, wait: Duration) -> Result<()> {
     let state = if queue_path(&queue, id, "processing").exists() {
         "processing"
     } else if queue_path(&queue, id, "request").exists() {
+        agent::revive_if_waiting(&queue);
         "queued"
     } else {
         "unknown"
@@ -2982,6 +2983,13 @@ fn serve(config_path: &Path, idle_exit: Option<Duration>) -> Result<()> {
         }
     };
     let config_bytes = fs::read(config_path)?;
+    let _ = fs::write(
+        config.queue_dir.join(agent::CONFIG_FILE),
+        fs::canonicalize(config_path)
+            .unwrap_or_else(|_| config_path.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\"),
+    );
     let mut heartbeat = agent::start_heartbeat(config_path, &config_bytes, &config.queue_dir)?;
     // A crash after taking a request might already have committed or pushed it. Never replay that
     // request automatically. Return an inspection-required receipt instead.
