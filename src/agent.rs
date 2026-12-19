@@ -286,10 +286,23 @@ fn runner_alive(queue: &Path) -> bool {
         .is_some_and(|beat| unix_now().saturating_sub(beat.beat) <= HEARTBEAT_STALE)
 }
 
+/// File in the queue naming the config its `serve` runs, so `status` can restart a stopped one.
+pub(crate) const CONFIG_FILE: &str = "serve.config";
+
+/// Restarts `serve` when a request waits and none is running (a swap or crash after it was queued).
+pub(crate) fn revive_if_waiting(queue: &Path) {
+    let Ok(config) = fs::read_to_string(queue.join(CONFIG_FILE)) else {
+        return;
+    };
+    if let Ok(true) = ensure_serving(Path::new(config.trim()), queue) {
+        eprintln!("the runner was not serving; started it");
+    }
+}
+
 /// Starts `serve` hidden and detached when nothing is serving the queue. It stops by itself after
 /// `AUTO_IDLE_MINUTES` with an empty queue, so nothing has to run at logon. Its output goes to
 /// `serve.log` in the queue.
-fn ensure_serving(config_path: &Path, queue: &Path) -> Result<bool> {
+pub(crate) fn ensure_serving(config_path: &Path, queue: &Path) -> Result<bool> {
     if runner_alive(queue) {
         return Ok(false);
     }
