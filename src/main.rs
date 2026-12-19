@@ -38,7 +38,7 @@ const QUEUE_POLL: Duration = Duration::from_millis(250);
 // Configuration
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     /// The agent's working copy. The runner commits from here.
@@ -73,7 +73,7 @@ struct Config {
     cache_limit_gb: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CiConfig {
     /// The workflow's `name:`.
@@ -88,7 +88,7 @@ struct CiConfig {
     timeout_minutes: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct LocalChecksConfig {
     /// Run `steps` when GitHub refuses to start CI for billing reasons. Off means such a PR stops
@@ -108,7 +108,7 @@ impl Default for LocalChecksConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckStep {
     name: String,
@@ -879,11 +879,11 @@ fn repo_lock(config: &Config) -> Result<File> {
     Ok(file)
 }
 
-fn commit_identity(config: &Config, expected_message: &str) -> Result<()> {
+fn commit_identity(config: &Config, rev: &str, expected_message: &str) -> Result<()> {
     let actual = checked(
         git(
             config,
-            &["log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B"],
+            &["log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", rev],
             false,
         )?,
         "reading commit identity",
@@ -2089,34 +2089,183 @@ fn check_operator_setup(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// After a failure before the commit: unstage the request's files and, when this request created
-/// its branch, switch back to the base and delete that branch (it holds no commit of its own).
-/// Returns what was done, for the receipt.
+/// How many paths one `git add` or `git reset` takes: Windows refuses a command line past 32,767
+/// characters, and a board move of 573 files passed it ("The filename or extension is too long",
+/// 2026-11-30).
+const PATHS_PER_CALL: usize = 100;
+
+/// Each request builds in its own worktree, so the shared checkout's branch, index and files are
+/// never touched while a publish runs (two chats share one checkout; owner, 2026-12-19).
+fn publish_dir(config: &Config, branch: &str) -> Result<PathBuf> {
+    let name: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(work_dir(config)?.join("publish").join(name))
+}
+
+/// Takes down a request's worktree. Errors are ignored: it may not exist.
+fn drop_worktree(config: &Config, dir: &Path) {
+    let dir_arg = setup::plain(dir);
+    let _ = git(config, &["worktree", "remove", "--force", &dir_arg], false);
+    let _ = fs::remove_dir_all(dir);
+    let _ = git(config, &["worktree", "prune"], false);
+}
+
+/// The worktree a request builds in, as a config whose `repo` is that folder. A new branch starts
+/// from the freshly fetched remote base; an existing one (a fix or a resume) is checked out again
+/// if its worktree is gone.
+fn open_worktree(config: &Config, request: &Request) -> Result<Config> {
+    let dir = publish_dir(config, &request.branch)?;
+    let dir_arg = setup::plain(&dir);
+    let wt = Config {
+        repo: dir.clone(),
+        ..config.clone()
+    };
+    if request.create_branch {
+        checked(
+            git(
+                config,
+                &["fetch", &config.remote, &config.base_branch],
+                false,
+            )?,
+            "fetching the base branch",
+        )?;
+        drop_worktree(config, &dir);
+        fs::create_dir_all(dir.parent().context("worktree folder has no parent")?)?;
+        let start = format!("{}/{}", config.remote, config.base_branch);
+        checked(
+            git(
+                config,
+                &["worktree", "add", "-b", &request.branch, &dir_arg, &start],
+                false,
+            )?,
+            "creating the request's worktree",
+        )?;
+        return Ok(wt);
+    }
+    let on_branch = dir.is_dir()
+        && git(&wt, &["branch", "--show-current"], false)
+            .ok()
+            .is_some_and(|out| out.success && out.stdout.trim() == request.branch);
+    if !on_branch {
+        drop_worktree(config, &dir);
+        fs::create_dir_all(dir.parent().context("worktree folder has no parent")?)?;
+        checked(
+            git(
+                config,
+                &["worktree", "add", &dir_arg, &request.branch],
+                false,
+            )?,
+            "checking the request's branch out again",
+        )?;
+    }
+    Ok(wt)
+}
+
+/// Copies each requested file from the shared checkout into the worktree (a file the checkout no
+/// longer has is deleted there). Refuses when a file differs between the shared checkout's HEAD
+/// and the remote base: the copy would undo what was merged since.
+fn copy_files(config: &Config, wt: &Config, request: &Request) -> Result<()> {
+    let remote_base = format!("{}/{}", config.remote, config.base_branch);
+    let moved = checked(
+        git(
+            config,
+            &["diff", "--name-only", "-z", "HEAD", &remote_base],
+            false,
+        )?,
+        "comparing the checkout with the remote base",
+    )?;
+    let moved: BTreeSet<&str> = moved.split('\0').filter(|f| !f.is_empty()).collect();
+    if let Some(file) = request.files.iter().find(|f| moved.contains(f.as_str())) {
+        bail!(
+            "{file} differs between the shared checkout's HEAD and {remote_base}; fast-forward \
+             the checkout before publishing it"
+        );
+    }
+    for file in &request.files {
+        validate_workspace_path(&config.repo, file)?;
+        let from = config.repo.join(file);
+        let to = wt.repo.join(file);
+        if from.is_dir() {
+            bail!("requested stage path is a directory: {file}");
+        }
+        if from.exists() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&from, &to).with_context(|| format!("copying {file}"))?;
+        } else if to.exists() {
+            fs::remove_file(&to).with_context(|| format!("removing {file}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// After the merge: bring the shared checkout up to the merged base without losing anyone's
+/// edits. On the base branch it fast-forwards; when the request's own files were edited again
+/// meanwhile, the base moves under them (index reset, edits kept) provided the merge touched
+/// nothing else. On another branch only the local base ref is advanced, if it can be.
+fn refresh_shared(config: &Config, request: &Request) -> Result<()> {
+    let remote_base = format!("{}/{}", config.remote, config.base_branch);
+    let current = checked(
+        git(config, &["branch", "--show-current"], false)?,
+        "checking branch",
+    )?;
+    if current != config.base_branch {
+        let spec = format!("{0}:{0}", config.base_branch);
+        let _ = git(config, &["fetch", &config.remote, &spec], false);
+        return Ok(());
+    }
+    if git(config, &["merge", "--ff-only", &remote_base], false)?.success {
+        return Ok(());
+    }
+    let changed = checked(
+        git(
+            config,
+            &["diff", "--name-only", "-z", "HEAD", &remote_base],
+            false,
+        )?,
+        "comparing base with the remote",
+    )?;
+    let ours: BTreeSet<&str> = request.files.iter().map(String::as_str).collect();
+    if !changed
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .all(|f| ours.contains(f))
+    {
+        bail!("the checkout cannot fast-forward over edits to files outside this request");
+    }
+    checked(
+        git(config, &["reset", "--mixed", "-q", &remote_base], false)?,
+        "moving base onto the merged remote",
+    )?;
+    Ok(())
+}
+
+/// After a failure before the commit: take the worktree down and, when this request created its
+/// branch, delete that branch (it holds no commit of its own). The shared checkout was never
+/// changed. Returns what was done, for the receipt.
 fn put_back(config: &Config, request: &Request) -> String {
-    let mut args = vec!["reset", "-q", "--"];
-    args.extend(request.files.iter().map(String::as_str));
-    if checked_or(git(config, &args, false), "unstaging").is_err() {
-        return "could not unstage; index left for inspection".into();
-    }
+    let Ok(dir) = publish_dir(config, &request.branch) else {
+        return "worktree left in place".into();
+    };
+    drop_worktree(config, &dir);
     if !request.create_branch {
-        return "files unstaged, changes kept".into();
+        return "worktree removed; the branch is unchanged".into();
     }
-    let back = checked_or(
-        git(config, &["switch", &config.base_branch], false),
-        "switching back",
-    )
-    .and_then(|_| {
-        checked_or(
-            git(config, &["branch", "-D", &request.branch], false),
-            "deleting branch",
-        )
-    });
-    match back {
-        Ok(_) => format!(
-            "files unstaged, back on {} with the changes kept",
-            config.base_branch
-        ),
-        Err(e) => format!("files unstaged, but {e}"),
+    match checked_or(
+        git(config, &["branch", "-D", &request.branch], false),
+        "deleting branch",
+    ) {
+        Ok(_) => "worktree and branch removed; the shared checkout was not touched".into(),
+        Err(e) => format!("worktree removed, but {e}"),
     }
 }
 
@@ -2131,7 +2280,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
         bail!("request branch must not be the base branch");
     }
 
-    let head = {
+    let (wt, head) = {
         let _lock = repo_lock(config)?;
         checked(
             git(
@@ -2141,84 +2290,80 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
             )?,
             "checking branch name",
         )?;
-        let current_branch = checked(
-            git(config, &["branch", "--show-current"], false)?,
-            "checking branch",
-        )?;
-        let current_head = checked(git(config, &["rev-parse", "HEAD"], false)?, "checking HEAD")?;
-        let staged = checked(
-            git(config, &["diff", "--cached", "--name-only"], false)?,
-            "checking index",
-        )?;
-        if !staged.is_empty() {
-            bail!("index already contains staged changes; refusing to mix operator work");
+        let exists = git(
+            config,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}", request.branch),
+            ],
+            false,
+        )?
+        .success;
+        if request.create_branch && exists {
+            bail!("branch {} already exists", request.branch);
         }
+        if !request.create_branch && !exists {
+            bail!("branch {} does not exist", request.branch);
+        }
+        let wt = open_worktree(config, request)?;
+        let current_head = checked(git(&wt, &["rev-parse", "HEAD"], false)?, "checking HEAD")?;
         if request.resume {
-            if current_branch != request.branch || current_head != request.expected_head {
-                bail!("resume requires the checkout on the request branch at expected_head");
+            if current_head != request.expected_head {
+                bail!("resume requires the branch at expected_head");
             }
             // Only a commit the runner itself made (pinned identity, this exact message) resumes.
-            commit_identity(config, &request.commit_message)?;
-            current_head
+            commit_identity(&wt, "HEAD", &request.commit_message)?;
+            (wt, current_head)
         } else {
-            if request.create_branch {
-                if current_branch != config.base_branch {
-                    bail!("branch creation requires the checkout to be on the base branch");
-                }
-                if !request.expected_head.is_empty() && current_head != request.expected_head {
-                    bail!("HEAD changed before branch creation");
-                }
-                if current_head != remote_branch_head(config)? {
-                    bail!("local base branch is not up to date with the remote");
-                }
-                checked(
-                    git(config, &["switch", "-c", &request.branch], false)?,
-                    "creating feature branch",
-                )?;
-            } else if current_branch != request.branch || current_head != request.expected_head {
+            if !request.create_branch && current_head != request.expected_head {
                 bail!("branch or HEAD changed before staging");
             }
-
-            for file in &request.files {
-                validate_workspace_path(&config.repo, file)?;
-                if config.repo.join(file).is_dir() {
-                    bail!("requested stage path is a directory: {file}");
+            let built = (|| -> Result<()> {
+                if request.create_branch
+                    && !request.expected_head.is_empty()
+                    && current_head != request.expected_head
+                {
+                    bail!("the remote base moved since the request was made");
                 }
-            }
-            let mut args = vec!["add", "--"];
-            args.extend(request.files.iter().map(String::as_str));
-            checked(git(config, &args, false)?, "staging requested paths")?;
-            let staged = checked(
-                git(config, &["diff", "--cached", "--name-only", "-z"], false)?,
-                "checking staged paths",
-            )?;
-            let staged: BTreeSet<&str> = staged.split('\0').filter(|s| !s.is_empty()).collect();
-            let allowed: BTreeSet<&str> = request.files.iter().map(String::as_str).collect();
-            if staged.is_empty() || !staged.is_subset(&allowed) {
-                bail!("staged paths do not match request; index left for inspection");
-            }
-            let committed = checked(
-                git(config, &["diff", "--cached", "--check"], false)?,
-                "checking staged diff",
-            )
-            .and_then(|_| {
+                copy_files(config, &wt, request)?;
+                for chunk in request.files.chunks(PATHS_PER_CALL) {
+                    let mut args = vec!["add", "--"];
+                    args.extend(chunk.iter().map(String::as_str));
+                    checked(git(&wt, &args, false)?, "staging requested paths")?;
+                }
+                let staged = checked(
+                    git(&wt, &["diff", "--cached", "--name-only", "-z"], false)?,
+                    "checking staged paths",
+                )?;
+                let staged: BTreeSet<&str> = staged.split('\0').filter(|s| !s.is_empty()).collect();
+                let allowed: BTreeSet<&str> = request.files.iter().map(String::as_str).collect();
+                if staged.is_empty() || !staged.is_subset(&allowed) {
+                    bail!("staged paths do not match request");
+                }
                 checked(
-                    git(config, &["commit", "-m", &request.commit_message], true)?,
+                    git(&wt, &["diff", "--cached", "--check"], false)?,
+                    "checking staged diff",
+                )?;
+                checked(
+                    git(&wt, &["commit", "-m", &request.commit_message], true)?,
                     "committing",
-                )
-            });
-            if let Err(e) = committed {
-                // Nothing was committed, so the operator's tree goes back as it was (owner,
-                // 2026-11-27: a whitespace error left 72 files staged on the new branch).
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = built {
+                // Nothing was committed, and the shared checkout was never touched.
                 bail!("{e}; {}", put_back(config, request));
             }
-            commit_identity(config, &request.commit_message)?;
-            checked(
-                git(config, &["rev-parse", "HEAD"], false)?,
-                "reading new HEAD",
-            )?
+            commit_identity(&wt, "HEAD", &request.commit_message)?;
+            let head = checked(git(&wt, &["rev-parse", "HEAD"], false)?, "reading new HEAD")?;
+            (wt, head)
         }
     };
+    let main = config;
+    // The rest (push, PR, checks, merge) works from the request's own worktree.
+    let config = &wt;
 
     // A failed attribution check above stops before any push. The runner never rewrites a commit
     // to hide provenance; the operator can inspect and repair a rejected local commit explicitly.
@@ -2318,7 +2463,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
         return Ok(needs_fix(request, pr.url, detail, path, kind));
     }
 
-    let _lock = repo_lock(config)?;
+    let _lock = repo_lock(main)?;
     let local = checked(
         git(config, &["rev-parse", "HEAD"], false)?,
         "checking HEAD before merge",
@@ -2415,55 +2560,22 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
     }
     timeline.mark("merged");
     let refresh = (|| -> Result<()> {
-        let switched = git(config, &["switch", &config.base_branch], false)?;
-        if !switched.success {
-            // A file in the merged PR was edited again while CI ran, so the switch would overwrite
-            // it. When the merged base's tree equals the branch's, moving the base there keeps
-            // those edits; otherwise the switch's own error stands.
-            let remote_base = format!("{}/{}", config.remote, config.base_branch);
-            checked(
-                git(
-                    config,
-                    &["fetch", &config.remote, &config.base_branch],
-                    false,
-                )?,
-                "fetching base",
-            )?;
-            if !git(config, &["diff", "--quiet", "HEAD", &remote_base], false)?.success {
-                checked(switched, "switching to base")?;
-            }
-            checked(
-                git(
-                    config,
-                    &["checkout", "-B", &config.base_branch, &remote_base],
-                    false,
-                )?,
-                "moving base onto the merged remote",
-            )?;
-        }
+        drop_worktree(main, &publish_dir(main, &request.branch)?);
         checked(
-            git(
-                config,
-                &["pull", "--ff-only", &config.remote, &config.base_branch],
-                false,
-            )?,
-            "refreshing base",
-        )?;
-        checked(
-            git(config, &["fetch", "--prune", &config.remote], false)?,
-            "pruning deleted remote branches",
+            git(main, &["fetch", "--prune", &main.remote], false)?,
+            "fetching and pruning",
         )?;
         // `gh pr merge -R` deletes only the remote branch. Remove the local one too, but only while
         // it still points at the exact commit that was reviewed and merged.
         let local = git(
-            config,
+            main,
             &["rev-parse", "--verify", "--quiet", &request.branch],
             false,
         )?;
         if local.success && local.stdout.trim() == head {
-            let _ = git(config, &["branch", "-D", "--", &request.branch], false)?;
+            let _ = git(main, &["branch", "-D", "--", &request.branch], false)?;
         }
-        Ok(())
+        refresh_shared(main, request)
     })();
     if refresh.is_ok() {
         timeline.mark("refreshed");
@@ -2603,6 +2715,37 @@ fn status(queue: &Path, id: &str, wait: Duration) -> Result<()> {
         "{}",
         serde_json::json!({"id": id, "status": state, "action": action, "next": next})
     );
+    Ok(())
+}
+
+/// `cancel QUEUE_DIR ID`: withdraw a request that has not started. The rename is atomic, so it
+/// either beats `serve` to the file (the request never runs) or fails (it already runs or ran).
+fn cancel(queue: &Path, id: &str) -> Result<()> {
+    if !valid_id(id) {
+        bail!("invalid request id");
+    }
+    let queue = fs::canonicalize(queue).context("runner queue does not exist")?;
+    if fs::rename(
+        queue_path(&queue, id, "request"),
+        queue_path(&queue, id, "sent"),
+    )
+    .is_err()
+    {
+        bail!("request {id} is not waiting in the queue (unknown, already running, or finished); check: status");
+    }
+    let receipt = Receipt {
+        id: id.into(),
+        status: "cancelled".into(),
+        detail: "cancelled before it started; nothing was committed, pushed or merged".into(),
+        pr_url: None,
+        diagnostic_log: None,
+        failure_kind: None,
+        action: Some(agent::DONE.into()),
+        next: None,
+        phases: Vec::new(),
+    };
+    write_json(&queue_path(&queue, id, "result"), &receipt)?;
+    println!("cancelled {id}");
     Ok(())
 }
 
@@ -2906,7 +3049,10 @@ fn serve(config_path: &Path, idle_exit: Option<Duration>) -> Result<()> {
                 continue;
             }
             let processing = queue_path(&config.queue_dir, id, "processing");
-            fs::rename(&path, &processing)?;
+            // A cancel may have taken the request out of the queue since it was listed.
+            if fs::rename(&path, &processing).is_err() {
+                continue;
+            }
             let (request, mut receipt) = run_request(&config, &processing, id);
             agent::finish_receipt(&mut receipt, &config, config_path, request.as_ref());
             eprintln!("{id}: {}", receipt.status);
@@ -2932,6 +3078,7 @@ const USAGE: &str = "usage:
   agent-pr-runner preflight CONFIG.json REQUEST.json
                                                 list every problem with a request; queues nothing
   agent-pr-runner submit QUEUE_DIR REQUEST.json queue a request and wait for its receipt
+  agent-pr-runner cancel QUEUE_DIR ID           withdraw a queued request that has not started
   agent-pr-runner status QUEUE_DIR ID [--wait SECONDS]
                                                 print a request's receipt or where it is; with
                                                 --wait, keep checking up to SECONDS (at most 900)
@@ -2943,7 +3090,7 @@ publish options:
   --verify CHECK=RESULT a verification row, such as \"cargo test=212 passed\"; repeat for each
   --trace TEXT          what the change answers; repeat for each
   --title TEXT          PR title (default: the message)
-  --branch NAME         new branch name when starting on the base branch (default: from the message)
+  --branch NAME         the new branch's name (default: from the message)
   --exclude PATH        leave a changed file out; repeat for each
   --retry ID            reuse an earlier attempt's text; given options replace it
   --id ID               request id (default: a fresh one from the branch)
@@ -2993,6 +3140,7 @@ fn main() -> Result<()> {
         [_, mode, queue, request] if mode == "submit" => {
             submit(Path::new(queue), Path::new(request))
         }
+        [_, mode, queue, id] if mode == "cancel" => cancel(Path::new(queue), &id.to_string_lossy()),
         [_, mode, queue, id] if mode == "status" => {
             status(Path::new(queue), &id.to_string_lossy(), Duration::ZERO)
         }
