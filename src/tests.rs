@@ -769,3 +769,59 @@ fn a_queued_request_can_be_cancelled_but_a_running_one_cannot() {
     assert!(!queue_path(&dir, "a2", "result").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn main_moves_when_the_tree_already_holds_the_merge() {
+    let root = std::env::temp_dir().join(format!("agent-pr-runner-refresh-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    // Git runs with the hooks folder the installed runner keeps beside its executable.
+    fs::create_dir_all(install_dir().unwrap().join("disabled-hooks")).unwrap();
+    let git_exe = resolve_program("git").unwrap();
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "repo": repo, "queue_dir": root.join("queue"), "git_exe": git_exe, "gh_exe": git_exe,
+        "repository": "test/refresh", "author_name": "t", "author_email": "t@example.com",
+        "github_login": "t", "ci": { "required_jobs": [] }
+    }))
+    .unwrap();
+    let run = |args: &[&str]| checked(git(&config, args, true).unwrap(), "test git").unwrap();
+    let write = |name: &str, text: &str| fs::write(repo.join(name), text).unwrap();
+    let read = |name: &str| fs::read_to_string(repo.join(name)).unwrap();
+
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "core.autocrlf", "false"]);
+    write("a.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write("b.txt", "old\n");
+    run(&["add", "."]);
+    run(&["commit", "-qm", "base"]);
+    let base = run(&["rev-parse", "HEAD"]);
+    write("a.txt", "one\n2\n3\n4\n5\n6\n7\n8\n9\n");
+    write("b.txt", "new\n");
+    run(&["commit", "-qam", "merged"]);
+    let merged = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/remotes/origin/main", &merged]);
+    // The shared tree: main still at the base, the merged text on disk plus a later edit.
+    run(&["reset", "-q", "--mixed", &base]);
+    write("a.txt", "one\n2\n3\n4\n5\n6\n7\n8\nlater\n");
+
+    let mut follow_up = request();
+    follow_up.files = vec!["unrelated.txt".into()];
+
+    // An outside file that does not hold the merged change keeps main where it is.
+    write("b.txt", "mine\n");
+    assert!(refresh_shared(&config, &follow_up, &base).is_err());
+    assert_eq!(run(&["rev-parse", "HEAD"]), base);
+
+    write("b.txt", "new\n");
+    refresh_shared(&config, &follow_up, &base).unwrap();
+    assert_eq!(run(&["rev-parse", "HEAD"]), merged);
+    assert_eq!(read("a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\nlater\n");
+
+    // Files the PR published move even when edited over the merged lines.
+    run(&["reset", "-q", "--mixed", &base]);
+    write("a.txt", "edited again\n");
+    refresh_shared(&config, &follow_up, &merged).unwrap();
+    assert_eq!(read("a.txt"), "edited again\n");
+    let _ = fs::remove_dir_all(&root);
+}

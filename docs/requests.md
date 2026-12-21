@@ -81,9 +81,10 @@ listed files from the shared checkout into it, so the checkout's branch, index a
 touched and two chats can publish at once. Nothing depends on which branch the checkout is on.
 
 After a merge the runner removes the worktree and fast-forwards the checkout's base to GitHub. When
-an agent edited a file from the merged pull request again while CI ran, the base moves under those
-edits (they are kept) as long as the merge changed no other file; otherwise the receipt is
-`merged_needs_refresh`. A checkout on another branch is left on it; only the local base ref moves.
+edits block that, the base moves under them (ref and index only; no file is touched) if the tree
+already holds the merge: each changed file was published by this pull request, or its change is
+already on disk. Otherwise the receipt is `merged_needs_refresh`. A checkout on another branch is
+left on it; only the local base ref moves.
 
 `cancel QUEUE_DIR ID` withdraws a request that is still waiting in the queue and writes a
 `cancelled` receipt (`action: done`). A request the runner already started cannot be cancelled.
