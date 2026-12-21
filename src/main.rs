@@ -2209,10 +2209,12 @@ fn copy_files(config: &Config, wt: &Config, request: &Request) -> Result<()> {
 }
 
 /// After the merge: bring the shared checkout up to the merged base without losing anyone's
-/// edits. On the base branch it fast-forwards; when the request's own files were edited again
-/// meanwhile, the base moves under them (index reset, edits kept) provided the merge touched
-/// nothing else. On another branch only the local base ref is advanced, if it can be.
-fn refresh_shared(config: &Config, request: &Request) -> Result<()> {
+/// edits. On the base branch it fast-forwards. When edits block that, the base moves under them
+/// (ref and index only, files untouched) provided the tree already holds what the merge brings:
+/// every changed file was published by this PR (`head`, the PR head commit) from this tree, or
+/// its change reverse-applies to the file on disk. On another branch only the local base ref is
+/// advanced, if it can be.
+fn refresh_shared(config: &Config, request: &Request, head: &str) -> Result<()> {
     let remote_base = format!("{}/{}", config.remote, config.base_branch);
     let current = checked(
         git(config, &["branch", "--show-current"], false)?,
@@ -2226,20 +2228,22 @@ fn refresh_shared(config: &Config, request: &Request) -> Result<()> {
     if git(config, &["merge", "--ff-only", &remote_base], false)?.success {
         return Ok(());
     }
-    let changed = checked(
-        git(
-            config,
-            &["diff", "--name-only", "-z", "HEAD", &remote_base],
-            false,
-        )?,
-        "comparing base with the remote",
-    )?;
-    let ours: BTreeSet<&str> = request.files.iter().map(String::as_str).collect();
-    if !changed
-        .split('\0')
-        .filter(|f| !f.is_empty())
-        .all(|f| ours.contains(f))
-    {
+    let names = |range: &[&str]| -> Result<BTreeSet<String>> {
+        let mut args = vec!["diff", "--name-only", "--no-renames", "-z"];
+        args.extend_from_slice(range);
+        let list = checked(git(config, &args, false)?, "comparing base with the remote")?;
+        Ok(list
+            .split('\0')
+            .filter(|f| !f.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    // A follow-up request lists only its own files; the PR may hold more from earlier ones.
+    let mut ours = names(&[&format!("HEAD...{head}")])?;
+    ours.extend(request.files.iter().cloned());
+    let changed = names(&["HEAD", &remote_base])?;
+    let outside: Vec<&String> = changed.difference(&ours).collect();
+    if !outside.is_empty() && !tree_holds(config, &remote_base, &outside)? {
         bail!("the checkout cannot fast-forward over edits to files outside this request");
     }
     checked(
@@ -2247,6 +2251,36 @@ fn refresh_shared(config: &Config, request: &Request) -> Result<()> {
         "moving base onto the merged remote",
     )?;
     Ok(())
+}
+
+/// Whether the files on disk already contain the change from HEAD to `remote_base` in `files`.
+fn tree_holds(config: &Config, remote_base: &str, files: &[&String]) -> Result<bool> {
+    fs::create_dir_all(&config.queue_dir)?;
+    let patch = config
+        .queue_dir
+        .join(format!("refresh-{}.patch", std::process::id()));
+    let patch_arg = patch.to_string_lossy().into_owned();
+    let output = format!("--output={patch_arg}");
+    // Written by git itself: captured output is trimmed, which would damage the patch.
+    let mut args = vec![
+        "diff",
+        "--binary",
+        "--no-renames",
+        &output,
+        "HEAD",
+        remote_base,
+        "--",
+    ];
+    args.extend(files.iter().map(|f| f.as_str()));
+    checked(git(config, &args, false)?, "writing the merged change")?;
+    let holds = git(
+        config,
+        &["apply", "--reverse", "--check", &patch_arg],
+        false,
+    )?
+    .success;
+    let _ = fs::remove_file(&patch);
+    Ok(holds)
 }
 
 /// After a failure before the commit: take the worktree down and, when this request created its
@@ -2575,7 +2609,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
         if local.success && local.stdout.trim() == head {
             let _ = git(main, &["branch", "-D", "--", &request.branch], false)?;
         }
-        refresh_shared(main, request)
+        refresh_shared(main, request, &head)
     })();
     if refresh.is_ok() {
         timeline.mark("refreshed");
