@@ -590,9 +590,43 @@ fn programs_resolve_on_path_and_missing_ones_do_not() {
 
 #[test]
 fn local_checks_comment_lists_what_ran_and_what_did_not() {
-    let note = local_checks_comment(&["cargo test".into(), "npm run build".into()]);
+    let note = local_checks_comment(
+        &["cargo test".into(), "npm run build".into()],
+        &["face npm test".into()],
+    );
     assert!(note.contains("`cargo test`, `npm run build`"));
+    assert!(note.contains("Skipped, because nothing they read changed: `face npm test`"));
     assert!(note.contains("Other CI platforms were not checked"));
+}
+
+#[test]
+fn a_step_is_skipped_only_when_every_changed_file_is_known_and_unread_by_it() {
+    let face = step(
+        serde_json::json!({"name": "face", "program": "npm", "only_if_changed": ["apps/", "docs/measurements/"]}),
+    );
+    let always = step(serde_json::json!({"name": "fmt", "program": "cargo"}));
+    let known = ["docs/".to_string(), "apps/".to_string()];
+    let docs = ["docs/dev/a.md".to_string()];
+    assert!(!step_wanted(&face, &known, Some(&docs)));
+    assert!(step_wanted(&always, &known, Some(&docs)));
+    assert!(step_wanted(
+        &face,
+        &known,
+        Some(&["docs/measurements/x.md".to_string()])
+    ));
+    assert!(step_wanted(
+        &face,
+        &known,
+        Some(&["apps/face/a.ts".to_string()])
+    ));
+    assert!(
+        step_wanted(&face, &known, Some(&["Cargo.toml".to_string()])),
+        "an unknown area runs everything"
+    );
+    assert!(
+        step_wanted(&face, &known, None),
+        "an unreadable list runs everything"
+    );
 }
 
 #[test]
