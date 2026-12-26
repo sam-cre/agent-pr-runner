@@ -96,6 +96,9 @@ struct LocalChecksConfig {
     enabled: bool,
     budget_minutes: u64,
     steps: Vec<CheckStep>,
+    /// Folders (or files) whose effect on each step's `only_if_changed` is known. A change that
+    /// touches any path outside these runs every step: when unsure, run everything.
+    known_areas: Vec<String>,
 }
 
 impl Default for LocalChecksConfig {
@@ -104,6 +107,7 @@ impl Default for LocalChecksConfig {
             enabled: false,
             budget_minutes: 60,
             steps: Vec::new(),
+            known_areas: Vec::new(),
         }
     }
 }
@@ -126,6 +130,10 @@ struct CheckStep {
     /// Run the step only when all of these paths exist in the checkout.
     #[serde(default)]
     only_if_exists: Vec<String>,
+    /// Run the step only when the change touches one of these path prefixes (or any path outside
+    /// `known_areas`). Empty means always.
+    #[serde(default)]
+    only_if_changed: Vec<String>,
 }
 
 fn default_base_branch() -> String {
@@ -1671,6 +1679,22 @@ fn step_applies(step: &CheckStep, checkout: &Path) -> bool {
         .all(|path| checkout.join(path).exists())
 }
 
+/// Whether the change touches what a step looks at. `changed` is None when the changed files could
+/// not be read, and then every step runs.
+fn step_wanted(step: &CheckStep, known: &[String], changed: Option<&[String]>) -> bool {
+    let Some(changed) = changed else { return true };
+    if step.only_if_changed.is_empty() {
+        return true;
+    }
+    changed.iter().any(|file| {
+        !known.iter().any(|k| file.starts_with(k.as_str()))
+            || step
+                .only_if_changed
+                .iter()
+                .any(|p| file.starts_with(p.as_str()))
+    })
+}
+
 /// The command for one check. It runs the commit's own code, so it gets no Git or GitHub overrides
 /// and no GitHub token from the runner's environment.
 fn check_command(step: &CheckStep, checkout: &Path, cache: &Path) -> Result<Command> {
@@ -1691,6 +1715,7 @@ fn check_command(step: &CheckStep, checkout: &Path, cache: &Path) -> Result<Comm
 struct LocalChecks {
     failed: Option<String>,
     ran: Vec<String>,
+    skipped: Vec<String>,
     kind: FailureKind,
     excerpt: String,
     log_path: String,
@@ -1732,8 +1757,36 @@ fn run_local_checks(config: &Config, request: &Request, head: &str) -> Result<Lo
         let start = Instant::now();
         let mut text = String::new();
         let mut ran = Vec::new();
+        let mut skipped = Vec::new();
+        // The files this change touches, read from the checkout: an unreadable list runs everything.
+        let changed = git(
+            config,
+            &[
+                "-C",
+                &dir_arg,
+                "diff",
+                "--name-only",
+                &format!("{}/{}...{}", config.remote, config.base_branch, head),
+            ],
+            false,
+        )
+        .ok()
+        .and_then(|out| checked(out, "listing the changed files").ok())
+        .map(|list| {
+            list.lines()
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|list| !list.is_empty());
         for step in &config.local_checks.steps {
             if !step_applies(step, &dir) {
+                continue;
+            }
+            if !step_wanted(step, &config.local_checks.known_areas, changed.as_deref()) {
+                skipped.push(step.name.clone());
+                log.write_all(
+                    format!("== {} skipped: nothing it reads changed ==\n", step.name).as_bytes(),
+                )?;
                 continue;
             }
             let left = config.checks_budget().saturating_sub(start.elapsed());
@@ -1752,6 +1805,7 @@ fn run_local_checks(config: &Config, request: &Request, head: &str) -> Result<Lo
                 return Ok(LocalChecks {
                     failed: Some(step.name.clone()),
                     ran,
+                    skipped,
                     kind: classify_failure(&text),
                     excerpt: summarize_failure(&text),
                     log_path: log_path.display().to_string(),
@@ -1776,6 +1830,7 @@ fn run_local_checks(config: &Config, request: &Request, head: &str) -> Result<Lo
         Ok(LocalChecks {
             failed: None,
             ran,
+            skipped,
             kind: FailureKind::Unknown,
             excerpt: String::new(),
             log_path: log_path.display().to_string(),
@@ -1796,17 +1851,27 @@ fn os_name() -> &'static str {
 }
 
 /// The note the runner leaves on a PR it merged without GitHub CI, so the PR page says so.
-fn local_checks_comment(ran: &[String]) -> String {
-    let list = ran
-        .iter()
-        .map(|name| format!("`{name}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
+fn local_checks_comment(ran: &[String], skipped: &[String]) -> String {
+    let names = |l: &[String]| {
+        l.iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let list = names(ran);
+    let left_out = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Skipped, because nothing they read changed: {}.",
+            names(skipped)
+        )
+    };
     format!(
         "GitHub could not start CI for this commit (the account is out of free Actions minutes or \
          has a billing problem). The runner ran these checks itself on a clean checkout of this \
-         exact commit on the operator's {} machine: {list}. All passed. Other CI platforms were \
-         not checked.",
+         exact commit on the operator's {} machine: {list}. All passed.{left_out} Other CI platforms \
+         were not checked.",
         os_name()
     )
 }
@@ -2430,6 +2495,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
     // configured checks itself on a clean checkout of this commit instead.
     let mut reran = false;
     let mut local_ran: Option<Vec<String>> = None;
+    let mut local_skipped: Vec<String> = Vec::new();
     let failure = loop {
         if wait_for_ci(config, request, &pr, &head, &expected_base)? == "pass" {
             break None;
@@ -2462,6 +2528,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
                     Some(checks.kind.label().to_string()),
                 ));
             }
+            local_skipped = checks.skipped;
             local_ran = Some(checks.ran);
             break None;
         }
@@ -2537,7 +2604,7 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
                     "-R",
                     &config.repository,
                     "--body",
-                    &local_checks_comment(ran),
+                    &local_checks_comment(ran, &local_skipped),
                 ],
             )?,
             "noting the local checks on the PR",
