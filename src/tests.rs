@@ -859,3 +859,53 @@ fn main_moves_when_the_tree_already_holds_the_merge() {
     assert_eq!(read("a.txt"), "edited again\n");
     let _ = fs::remove_dir_all(&root);
 }
+
+/// The owner's real RAV config (skipped where it is not installed): which steps each kind of
+/// change runs. A dead link in `docs/` is read by the engine tests, so a face file that docs link
+/// to must still run them.
+#[test]
+fn the_real_rav_config_picks_the_right_steps() {
+    let Ok(bytes) = fs::read("C:/Users/SamRo/agent-pr-runner/configs/RAV.json") else {
+        return;
+    };
+    let config: Config = serde_json::from_slice(&bytes).unwrap();
+    let ran = |files: &[&str]| -> Vec<String> {
+        let changed: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        config
+            .local_checks
+            .steps
+            .iter()
+            .filter(|s| step_wanted(s, &config.local_checks.known_areas, Some(&changed)))
+            .map(|s| s.name.clone())
+            .collect()
+    };
+    let face = [
+        "face npm ci",
+        "face npm test",
+        "face build",
+        "face cargo test",
+        "face cargo clippy",
+    ];
+    let engine = ["cargo test", "cargo clean", "cargo clippy"];
+    let docs = ran(&["docs/dev/a.md"]);
+    assert_eq!(docs, ["cargo fmt", "cargo test"], "docs only");
+    let readme = ran(&["apps/face/README.md"]);
+    assert!(
+        readme.contains(&"cargo test".into()),
+        "a linked face file runs the link test"
+    );
+    assert!(!readme.contains(&"cargo clippy".into()));
+    assert!(face.iter().all(|f| readme.contains(&f.to_string())));
+    let tests_only = ran(&["apps/face/tests/a.test.ts"]);
+    assert!(tests_only.contains(&"cargo test".into()));
+    assert!(face.iter().all(|f| tests_only.contains(&f.to_string())));
+    let eng = ran(&["engine/src/a.rs"]);
+    assert!(engine.iter().all(|f| eng.contains(&f.to_string())));
+    assert!(face.iter().all(|f| eng.contains(&f.to_string())));
+    let unknown = ran(&["Cargo.toml"]);
+    assert_eq!(
+        unknown.len(),
+        config.local_checks.steps.len(),
+        "unknown path runs all"
+    );
+}
