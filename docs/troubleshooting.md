@@ -39,7 +39,7 @@ Receipts carry a `detail` line. Find its wording below.
 | Message | Cause and fix |
 | --- | --- |
 | `... differs between the shared checkout's HEAD and origin/main` | A listed file changed on GitHub since the checkout's base. Fast-forward the checkout (the operator), then republish. |
-| `the remote base moved since the request was made` | Another PR merged while this one queued. Run `publish` again. |
+| `the remote base no longer holds the commit the request was made on` | The base branch was rewritten on GitHub. Update the checkout, then run `publish` again. Another PR merging while this one queued is fine: the request is built and checked on the newer base. |
 | `branch or HEAD changed before staging` | `expected_head` is stale. Run `publish` again. |
 | `staged paths do not match request` | A listed path is ignored by `.gitignore`, misspelled, or unchanged. Nothing was committed; the worktree was removed. |
 | `checking staged diff failed: ... trailing whitespace` | Fix the whitespace error the detail names and resubmit. Nothing was committed: the runner removed the request's worktree and, for a new branch, deleted the branch (the shared checkout was never touched), so a fresh request starts clean. The same happens when the commit itself fails. |
