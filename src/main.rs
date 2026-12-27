@@ -2234,6 +2234,19 @@ fn open_worktree(config: &Config, request: &Request) -> Result<Config> {
     Ok(wt)
 }
 
+/// Whether the remote base still holds the commit the request was made on: the same commit, or
+/// later merges on top of it. Then the request is built on the newer base; `copy_files` refuses
+/// it if one of its own files would undo a merge, and the checks run on the combined result.
+fn base_moved_on(config: &Config, expected: &str, now: &str) -> Result<bool> {
+    Ok(expected == now
+        || git(
+            config,
+            &["merge-base", "--is-ancestor", expected, now],
+            false,
+        )?
+        .success)
+}
+
 /// Copies each requested file from the shared checkout into the worktree (a file the checkout no
 /// longer has is deleted there). Refuses when a file differs between the shared checkout's HEAD
 /// and the remote base: the copy would undo what was merged since.
@@ -2422,9 +2435,9 @@ fn execute(config: &Config, request: &Request, timeline: &mut Timeline) -> Resul
             let built = (|| -> Result<()> {
                 if request.create_branch
                     && !request.expected_head.is_empty()
-                    && current_head != request.expected_head
+                    && !base_moved_on(config, &request.expected_head, &current_head)?
                 {
-                    bail!("the remote base moved since the request was made");
+                    bail!("the remote base no longer holds the commit the request was made on");
                 }
                 copy_files(config, &wt, request)?;
                 for chunk in request.files.chunks(PATHS_PER_CALL) {

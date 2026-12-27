@@ -852,6 +852,18 @@ fn main_moves_when_the_tree_already_holds_the_merge() {
     assert_eq!(run(&["rev-parse", "HEAD"]), merged);
     assert_eq!(read("a.txt"), "one\n2\n3\n4\n5\n6\n7\n8\nlater\n");
 
+    // A request made before another merge still builds on the newer base; one made on a commit
+    // the base never held does not, and a file that merge changed is refused by name.
+    assert!(base_moved_on(&config, &merged, &merged).unwrap());
+    assert!(base_moved_on(&config, &base, &merged).unwrap());
+    assert!(!base_moved_on(&config, &merged, &base).unwrap());
+    assert!(!base_moved_on(&config, &"b".repeat(40), &merged).unwrap());
+    run(&["reset", "-q", "--mixed", &base]);
+    let mut overlap = request();
+    overlap.files = vec!["b.txt".into()];
+    let err = copy_files(&config, &config, &overlap).unwrap_err();
+    assert!(err.to_string().contains("b.txt differs"), "{err}");
+
     // Files the PR published move even when edited over the merged lines.
     run(&["reset", "-q", "--mixed", &base]);
     write("a.txt", "edited again\n");
